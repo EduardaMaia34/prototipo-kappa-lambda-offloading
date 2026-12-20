@@ -1,84 +1,98 @@
-Protótipo Experimental de Offloading Computacional em Sistemas IoT (Lambda vs. Kappa)
+# Protótipo Experimental de Offloading Computacional em Sistemas IoT (Lambda vs. Kappa)
 
-Documentação cronológica do protótipo multimódulo em Java desenvolvido para a Iniciação Científica (PICI — UFERSA, Offloading Computacional em Sistemas IoT com Arquiteturas Lambda e Kappa), organizada na sequência em que a infraestrutura, o Maven, os tópicos, as tabelas e o contrato foram configurados e validados.
+Documentação consolidada do protótipo multimódulo em Java desenvolvido para a Iniciação Científica (**PICI — UFERSA**, *Offloading Computacional em Sistemas IoT com Arquiteturas Lambda e Kappa*), seguindo a ordem cronológica em que a arquitetura, a infraestrutura e o contrato de dados foram definidos e validados.
 
-1. Concepção Arquitetural (Lambda vs. Kappa)
+---
 
-Definição do objetivo experimental e da separação entre os dois pipelines sobre o mesmo cenário de offloading (LOCAL, EDGE, CLOUD):
+## 1. Arquitetura e Visão Geral
 
-Origem e borda: dispositivos IoT (ESP32, Pico ou simulados) enviam leituras (temperatura, umidade, pressão) via MQTT/CoAP a um Gateway de Borda com pré-processamento leve e decisão inicial de offloading.
+O protótipo avalia duas arquiteturas de processamento contínuo para telemetria IoT com decisões de offloading (`LOCAL`, `EDGE`, `CLOUD`):
 
-Arquitetura Lambda (dois ramos):
+* **Origem e Borda:** dispositivos IoT (ex.: ESP32, Pico ou simulados) enviam leituras ambientais (temperatura, umidade, pressão) via MQTT/CoAP para um Gateway de Borda, responsável por pré-processamento leve e decisão inicial de offloading.
+* **Arquitetura Lambda (dois ramos):**
+  * **Tópico de entrada:** `iot.telemetry.raw`
+  * **Speed Layer (`lambda-speed`):** processamento em quase tempo real (janela deslizante/média móvel, detecção de anomalias e `UPSERT` idempotente no PostgreSQL)
+  * **Batch Layer (`lambda-batch`):** consolidação histórica em lote e reprocessamento periódico
+  * **Serving Layer:** consultas consolidadas sobre `lambda_speed_metrics` e `lambda_batch_aggregates`
+* **Arquitetura Kappa (fluxo único + replay):**
+  * **Tópico de entrada:** `iot.telemetry.events` (log imutável particionado)
+  * **Stream Processing (`kappa`):** processamento contínuo sobre o log gravando em `kappa_state`, com *replay* quando a lógica/versão de regra muda
 
-Tópico iot.telemetry.raw.
+---
 
-Speed Layer (lambda-speed): processamento em quase tempo real (janela deslizante/média móvel, anomalia e UPSERT idempotente).
+## 2. Infraestrutura Docker (Kafka + PostgreSQL)
 
-Batch Layer (lambda-batch, a implementar): consolidação histórica em lote.
+* **Broker Kafka (`kafka-proto`):** Apache Kafka 3.9.0 em modo **KRaft** (sem ZooKeeper), configurado para acesso local em `localhost:9092` e controller em `127.0.0.1:9093`.
+* **Banco de Dados (`postgres-proto`):** PostgreSQL 16 com banco `offloading_proto`, credenciais `proto` e volume persistente (`postgres_data`).
 
-Serving Layer: consulta combinada em PostgreSQL.
+```fish
+docker compose up -d
+docker compose ps -a
+```
 
-Arquitetura Kappa (fluxo único + replay):
+---
 
-Tópico iot.telemetry.events (log imutável particionado).
+## 3. Configuração Maven Multimódulo
 
-Stream Processing (kappa, a implementar): processamento contínuo com reprocessamento via replay do log quando a regra muda.
+* **Raiz (`prototipo/pom.xml`):** `groupId` `ufersa.ic`, `version` `1.0-SNAPSHOT`, `packaging` `pom`, Java 21 e gerenciamento centralizado de dependências (`kafka-clients` `3.9.0`, `jackson-*` `2.18.2`, `postgresql` `42.7.5`, `slf4j-simple` `2.0.16`).
+* **Módulos:**
+  * `common`: herda `ufersa.ic:prototipo`, contém o contrato compartilhado e dependências Jackson + JSR-310.
+  * `lambda-speed`: herda `ufersa.ic:prototipo`, depende de `ufersa.ic:common`, `kafka-clients` e `postgresql`.
 
-2. Infraestrutura Docker Compose (Kafka 3.9.0 KRaft + PostgreSQL 16)
-
-Estruturação do docker-compose.yml e subida dos serviços:
-
-Kafka (kafka-proto): Apache Kafka 3.9.0 em modo KRaft (sem ZooKeeper), configurado com PLAINTEXT://localhost:9092 para clientes e 127.0.0.1:9093 para o controller.
-
-PostgreSQL (postgres-proto): PostgreSQL 16 com banco offloading_proto, usuário/senha proto e volume persistente postgres_data.
-
-Inicialização: docker compose up -d.
-
-3. Estrutura Maven Multimódulo e POMs
-
-Configuração da base multimódulo em Java 21 (prototipo, common e lambda-speed):
-
-Padronização do groupId ufersa.ic no POM raiz (packaging: pom), no common/pom.xml e no <parent> do lambda-speed/pom.xml.
-
-Centralização de versões em <dependencyManagement> no POM raiz (kafka-clients 3.9.0, jackson-databind e jackson-datatype-jsr310 2.18.2, postgresql 42.7.5, slf4j-simple 2.0.16).
-
-Vínculo de lambda-speed ao módulo common.
-
+```text
 prototipo/
 ├── pom.xml
 ├── docker-compose.yml
 ├── common/
 │   ├── pom.xml
-│   └── src/main/java/ufersa/ic/common/
+│   └── src/
+│       └── main/java/ufersa/ic/common/
+│           ├── ExecutionLocation.java
+│           ├── TelemetryEvent.java
+│           └── EventCodec.java
 └── lambda-speed/
     ├── pom.xml
-    └── src/main/java/ufersa/ic/speed/
+    └── src/
+        └── main/java/ufersa/ic/speed/
+```
 
-4. Criação e Padronização dos Tópicos no Kafka
+> A pasta `target/` é gerada pelo Maven e não deve ser editada manualmente.
 
-Configuração dos tópicos iot.telemetry.raw e iot.telemetry.events com simetria de 3 partições e fator de replicação 1:
+---
 
-docker exec -it kafka-proto /opt/kafka/bin/kafka-topics.sh \
-  --bootstrap-server localhost:9092 \
-  --alter --topic iot.telemetry.raw --partitions 3
+## 4. Tópicos Kafka
 
+Os tópicos foram padronizados com **3 partições** e **fator de replicação 1**:
+
+* `iot.telemetry.raw` (3 partições, RF 1)
+* `iot.telemetry.events` (3 partições, RF 1)
+
+```fish
 docker exec -it kafka-proto /opt/kafka/bin/kafka-topics.sh \
   --bootstrap-server localhost:9092 --describe
+```
 
-5. Criação e Conferência das Tabelas no PostgreSQL
+---
 
-Validação das três tabelas no banco offloading_proto (schema public, owner proto) via \dt:
+## 5. Tabelas PostgreSQL
 
-lambda_speed_metrics — chave primária event_id, metadados de offloading, ingest_ts, processed_ts, payload_bytes, rolling_avg e is_anomaly.
+No banco `offloading_proto` (schema `public`, owner `proto`), as três tabelas estão criadas e validadas:
 
-lambda_batch_aggregates — chave composta (device_id, execution_location, window_start), event_count, total_payload_bytes e avg_sensor_value.
+* `lambda_speed_metrics`: chave primária `event_id`, `device_id`, `task_id`, `execution_location`, `ingest_ts`, `processed_ts`, `payload_bytes`, `rolling_avg`, `is_anomaly`.
+* `lambda_batch_aggregates`: chave composta `(device_id, execution_location, window_start)`, `event_count`, `total_payload_bytes`, `avg_sensor_value`.
+* `kappa_state`: chave primária `event_id`, `device_id`, `task_id`, `execution_location`, `rule_version`, `ingest_ts`, `payload_bytes`, `is_anomaly`.
 
-kappa_state — chave primária event_id, device_id, task_id, execution_location, rule_version, ingest_ts, payload_bytes e is_anomaly.
+```fish
+docker exec -i postgres-proto psql -U proto -d offloading_proto -c "\dt"
+```
 
-6. Definição do Contrato JSON
+---
 
-Alinhamento do contrato de mensagem ao diagrama (event_id, device_id, task_id, ingest_ts, execution_location, payload_bytes, sensores) com rastreabilidade de borda (gateway_id, protocol, offload_policy), rule_version, schema_version e telemetria_execucao:
+## 6. Contrato de Mensagem (JSON)
 
+Payload comum em `snake_case` alinhado ao fluxo de borda, telemetria e versionamento de regras:
+
+```json
 {
   "schema_version": "1.0",
   "event_id": "8f2c1b9e-5d7a-4b1e-9a3f-12c8e7a04d11",
@@ -102,17 +116,23 @@ Alinhamento do contrato de mensagem ao diagrama (event_id, device_id, task_id, i
     "bateria_pct": 87.5
   }
 }
+```
 
-7. Implementação do Contrato no Módulo common e Fluxo do Payload
+O payload não é um arquivo de código Java: trafega em memória no produtor, fica nos logs das partições do Kafka e é desserializado pelos consumidores (exemplos de teste podem ficar em `common/src/test/resources/` ou `docs/`).
 
-Organização do pacote ufersa.ic.common em common/src/main/java/ufersa/ic/common/:
+---
 
-ExecutionLocation.java: enum LOCAL, EDGE, CLOUD.
+## 7. Classes do Módulo `common`
 
-TelemetryEvent.java: record imutável com @JsonIgnoreProperties(ignoreUnknown = true), @JsonProperty em snake_case, SensorReadings e ExecutionTelemetry.
+Endereço base: `common/src/main/java/ufersa/ic/common/`
 
-EventCodec.java: ObjectMapper com JavaTimeModule, SNAKE_CASE e ISO-8601 UTC (toJson / fromJson).
+* **`ExecutionLocation.java`**: enum fechado (`LOCAL`, `EDGE`, `CLOUD`) para representar o destino de execução.
+* **`TelemetryEvent.java`**: `record` imutável com `@JsonIgnoreProperties(ignoreUnknown = true)` e anotações `@JsonProperty` em `snake_case`, incluindo os sub-records `SensorReadings` (`temperatura_c`, `umidade_pct`, `pressao_hpa`) e `ExecutionTelemetry` (`latencia_ms`, `cpu_pct`, `bateria_pct`).
+* **`EventCodec.java`**: encapsula um `ObjectMapper` com `JavaTimeModule`, `PropertyNamingStrategies.SNAKE_CASE` e `WRITE_DATES_AS_TIMESTAMPS = false` (ISO-8601 UTC), expondo `toJson` e `fromJson`.
 
-Fluxo do payload: trafega em memória no produtor, fica persistido nas partições do Kafka e é desserializado pelos workers (exemplos opcionais em common/src/test/resources/ ou docs/).
-
+```fish
 mvn -pl common clean install
+```
+
+---
+
