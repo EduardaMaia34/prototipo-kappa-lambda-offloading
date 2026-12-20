@@ -8,7 +8,7 @@ Documentação consolidada do protótipo multimódulo em Java desenvolvido para 
 
 O protótipo avalia duas arquiteturas de processamento contínuo para telemetria IoT com decisões de offloading (`LOCAL`, `EDGE`, `CLOUD`):
 
-* **Origem e Borda:** dispositivos IoT (ex.: ESP32, Pico ou simulados) enviam leituras ambientais (temperatura, umidade, pressão) via MQTT/CoAP para um Gateway de Borda, responsável por pré-processamento leve e decisão inicial de offloading.
+* **Origem e Borda:** dispositivos IoT (ex.: ESP32, Pico ou simulados) enviam leituras ambientais via MQTT/CoAP para um Gateway de Borda, responsável por pré-processamento leve e decisão inicial de offloading.
 * **Arquitetura Lambda (dois ramos):**
   * **Tópico de entrada:** `iot.telemetry.raw`
   * **Speed Layer (`lambda-speed`):** processamento em quase tempo real (janela deslizante/média móvel, detecção de anomalias e `UPSERT` idempotente no PostgreSQL)
@@ -118,7 +118,7 @@ Payload comum em `snake_case` alinhado ao fluxo de borda, telemetria e versionam
 }
 ```
 
-O payload não é um arquivo de código Java: trafega em memória no produtor, fica nos logs das partições do Kafka e é desserializado pelos consumidores (exemplos de teste podem ficar em `common/src/test/resources/` ou `docs/`).
+O payload não é um arquivo de código Java
 
 ---
 
