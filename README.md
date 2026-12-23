@@ -1,6 +1,6 @@
 # Protótipo Experimental de Offloading Computacional em Sistemas IoT (Lambda vs. Kappa)
 
-Documentação consolidada do protótipo multimódulo em Java desenvolvido para a Iniciação Científica (**PICI — UFERSA**, *Offloading Computacional em Sistemas IoT com Arquiteturas Lambda e Kappa*), seguindo a ordem cronológica em que a arquitetura, a infraestrutura e o contrato de dados foram definidos e validados.
+Documentação consolidada do protótipo multimódulo em Java desenvolvido para a Iniciação Científica (**PICSA+ — UFERSA**, *Offloading Computacional em Sistemas IoT com Arquiteturas Lambda e Kappa*), seguindo a ordem cronológica em que a arquitetura, a infraestrutura e o contrato de dados foram definidos e validados.
 
 ---
 
