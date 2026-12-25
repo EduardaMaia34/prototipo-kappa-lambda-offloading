@@ -136,3 +136,27 @@ mvn -pl common clean install
 
 ---
 
+## Speed Layer (`lambda-speed` / `SpeedWorker`)
+
+O módulo `lambda-speed` implementa o processamento de baixa latência da arquitetura Lambda para telemetria clínica de pacientes (`patient_id`, `device_id` e `sinais_vitais`), consumindo o tópico Kafka `iot.telemetry.raw` e persistindo métricas consolidadas no PostgreSQL 16 (`offloading_proto.lambda_speed_metrics`).
+
+### Principais características implementadas
+- **Contrato compartilhado (`common`):** desserialização JSON via `EventCodec` (`SNAKE_CASE` + `JavaTimeModule`) para `TelemetryEvent`, incluindo `sinais_vitais` e `telemetria_execucao`.
+- **Estado por paciente em memória:** janelas deslizantes multivariáveis (`PatientWindowState` / `RollingWindow`) isoladas por `patient_id` (ex.: `pac-01` vs. `pac-02`), calculando médias móveis (como $\text{SpO}_2$ com *fallback* para temperatura).
+- **Triagem clínica composta:** avaliação independente com tolerância a campos nulos e emissão de alertas estruturados no log (`spo2_baixo`, `temperatura_alta`, `taquicardia`, entre outros limiares configuráveis por variável de ambiente).
+- **Persistência idempotente e commit ordenado:** lotes via `UPSERT` (`INSERT ... ON CONFLICT (event_id) DO UPDATE`), transação JDBC explícita (`conn.commit()`) seguida de `consumer.commitSync()` (semântica *at-least-once* segura, não um 2PC distribuído).
+- **Encerramento gracioso:** *shutdown hook* acionando `consumer.wakeup()` para liberar o *poll* e fechar recursos Kafka/JDBC sem perda de lote em curso.
+
+### Validação ponta a ponta e resultados obtidos
+1. **Alerta composto e persistência inicial:** o envio de `evt-pac-001` (`pac-01` / `wearable-01`) disparou o alerta clínico com `spo2_baixo(90.5)`, `temperatura_alta(38.4)` e `taquicardia(126)` e gravou `is_anomaly = t`.
+2. **Idempotência sob reentrega:** o reenvio de `evt-pac-001` manteve 1 única linha na tabela e atualizou `processed_ts`; como a avaliação ocorre antes do `UPSERT`, a reentrega também entrou na `RollingWindow` em memória do `pac-01` (`90.5`, `90.5`, `97.5` após `evt-pac-002` → média `92.8333...`).
+3. **Isolamento por paciente:** o envio de `evt-pac-003` (`pac-02` / `wearable-02`) abriu janela própria (`rolling_avg = 99`, `is_anomaly = f`), sem misturar com o histórico do `pac-01`.
+
+```text
+  event_id   |  device_id  | execution_location | payload_bytes |    rolling_avg    | is_anomaly |         processed_ts          
+-------------+-------------+--------------------+---------------+-------------------+------------+-------------------------------
+ evt-pac-001 | wearable-01 | EDGE               |           320 |              90.5 | t          | 2026-12-25 19:21:18.796877+00
+ evt-pac-002 | wearable-01 | EDGE               |           320 | 92.83333333333333 | f          | 2026-12-25 19:22:56.128873+00
+ evt-pac-003 | wearable-02 | EDGE               |           320 |                99 | f          | 2026-12-25 19:24:36.135671+00
+(3 rows)
+
