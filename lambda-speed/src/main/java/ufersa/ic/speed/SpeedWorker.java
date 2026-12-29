@@ -5,6 +5,7 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.sql.Types;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
@@ -33,6 +34,7 @@ public final class SpeedWorker {
     private static final String TOPIC = env("KAFKA_TOPIC", "iot.telemetry.raw");
     private static final String BOOTSTRAP = env("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092");
     private static final String GROUP_ID = env("KAFKA_GROUP_ID", "lambda-speed-group");
+    private static final String RUN_ID = env("BENCHMARK_RUN_ID", "baseline");
 
     private static final String JDBC_URL = env("PG_URL", "jdbc:postgresql://localhost:5432/offloading_proto");
     private static final String PG_USER = env("PG_USER", "proto");
@@ -52,7 +54,7 @@ public final class SpeedWorker {
     private static final int RR_MIN_RPM = Integer.parseInt(env("VITALS_RR_MIN_RPM", "8"));
     private static final int RR_MAX_RPM = Integer.parseInt(env("VITALS_RR_MAX_RPM", "28"));
 
-    //impede que a msm msg seja gravada mais de uma vez, caso seja repetida fara apenas um update
+    // V3: chave primaria composta (run_id, event_id) para isolar replays e benchmarks por rodada
     private static final String UPSERT_SQL = """
         INSERT INTO lambda_speed_metrics (
             event_id,
@@ -63,9 +65,15 @@ public final class SpeedWorker {
             processed_ts,
             payload_bytes,
             rolling_avg,
-            is_anomaly
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT (event_id) DO UPDATE SET
+            is_anomaly,
+            run_id,
+            patient_id,
+            spo2_pct,
+            temp_c,
+            hr_bpm,
+            alert_reasons
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT (run_id, event_id) DO UPDATE SET
             device_id = EXCLUDED.device_id,
             task_id = EXCLUDED.task_id,
             execution_location = EXCLUDED.execution_location,
@@ -73,7 +81,12 @@ public final class SpeedWorker {
             processed_ts = EXCLUDED.processed_ts,
             payload_bytes = EXCLUDED.payload_bytes,
             rolling_avg = EXCLUDED.rolling_avg,
-            is_anomaly = EXCLUDED.is_anomaly
+            is_anomaly = EXCLUDED.is_anomaly,
+            patient_id = EXCLUDED.patient_id,
+            spo2_pct = EXCLUDED.spo2_pct,
+            temp_c = EXCLUDED.temp_c,
+            hr_bpm = EXCLUDED.hr_bpm,
+            alert_reasons = EXCLUDED.alert_reasons
         """;
 
     private SpeedWorker() {}
@@ -96,12 +109,12 @@ public final class SpeedWorker {
             }));
 
             consumer.subscribe(List.of(TOPIC));
-            log.info("SpeedWorker clínico ativo em topic={} group={}", TOPIC, GROUP_ID);
+            log.info("SpeedWorker clínico ativo em runId={} topic={} group={}", RUN_ID, TOPIC, GROUP_ID);
 
             while (running.get()) {
                 ConsumerRecords<String, String> records;
                 try {
-                    records = consumer.poll(Duration.ofMillis(500)); //coleta lote de dados
+                    records = consumer.poll(Duration.ofMillis(500));
                 } catch (WakeupException e) {
                     if (!running.get()) {
                         break;
@@ -115,36 +128,34 @@ public final class SpeedWorker {
 
                 int processed = 0;
                 for (ConsumerRecord<String, String> record : records) {
-                    //val;idacao e desserializacao co evento
                     TelemetryEvent event;
                     try {
-                        event = EventCodec.fromJson(record.value()); //contrato json
+                        event = EventCodec.fromJson(record.value());
                     } catch (IllegalArgumentException ex) {
                         log.warn("Evento inválido ignorado offset={} partition={}: {}",
                                 record.offset(), record.partition(), ex.getMessage());
                         continue;
                     }
 
-                    //agrupa 6 janelas para cada chave de paciente
                     String patientKey = resolvePatientKey(event);
+                    String stateKey = RUN_ID + ":" + patientKey;
                     PatientWindowState state = statesByPatient.computeIfAbsent(
-                            patientKey, k -> new PatientWindowState(WINDOW_SIZE)
+                            stateKey, k -> new PatientWindowState(WINDOW_SIZE)
                     );
 
                     EvaluationResult eval = evaluateVitals(event, state, record);
                     double rollingMetric = eval.primaryRollingAvg();
 
-                    bindUpsert(upsert, event, Instant.now(), rollingMetric, eval.isAnomaly());
+                    bindUpsert(upsert, event, Instant.now(), rollingMetric, eval);
                     upsert.addBatch();
                     processed++;
 
                     if (eval.isAnomaly()) {
-                        log.warn("Alerta clínico patient={} event={} reasons={}",
-                                patientKey, event.eventId(), eval.reasons());
+                        log.warn("Alerta clínico runId={} patient={} event={} reasons={}",
+                                RUN_ID, patientKey, event.eventId(), eval.reasons());
                     }
                 }
 
-                //"commit em duas etapas" -> garante que o kafka so marque os eventos como lidos apos serem grvados no postgres
                 if (processed > 0) {
                     upsert.executeBatch();
                     conn.commit();
@@ -158,7 +169,6 @@ public final class SpeedWorker {
         }
     }
 
-    //desserializa json e verifica dados do paciente
     private static EvaluationResult evaluateVitals(
             TelemetryEvent event,
             PatientWindowState state,
@@ -167,41 +177,44 @@ public final class SpeedWorker {
         TelemetryEvent.VitalSigns vitals = event.sinaisVitais();
         List<String> reasons = new ArrayList<>();
         Double primaryAvg = null;
+        Double spo2Val = null;
+        Double tempVal = null;
+        Integer hrVal = null;
 
         if (vitals == null) {
             reasons.add("sinais_vitais_ausentes");
             log.warn("sinais_vitais ausente no evento {} (offset={})", event.eventId(), record.offset());
-            return new EvaluationResult(false, 0.0, reasons);
+            return new EvaluationResult(false, 0.0, reasons, null, null, null);
         }
 
         if (vitals.spo2Pct() != null) {
-            double spo2 = vitals.spo2Pct();
-            primaryAvg = state.spo2.addAndAvg(spo2);
-            if (spo2 < SPO2_MIN_PCT) {
-                reasons.add("spo2_baixo(" + spo2 + ")");
+            spo2Val = vitals.spo2Pct();
+            primaryAvg = state.spo2.addAndAvg(spo2Val);
+            if (spo2Val < SPO2_MIN_PCT) {
+                reasons.add("spo2_baixo(" + spo2Val + ")");
             }
         }
 
         if (vitals.temperaturaC() != null) {
-            double temp = vitals.temperaturaC();
-            double tempAvg = state.temp.addAndAvg(temp);
+            tempVal = vitals.temperaturaC();
+            double tempAvg = state.temp.addAndAvg(tempVal);
             if (primaryAvg == null) {
                 primaryAvg = tempAvg;
             }
-            if (temp >= TEMP_HIGH_C) {
-                reasons.add("temperatura_alta(" + temp + ")");
-            } else if (temp <= TEMP_LOW_C) {
-                reasons.add("temperatura_baixa(" + temp + ")");
+            if (tempVal >= TEMP_HIGH_C) {
+                reasons.add("temperatura_alta(" + tempVal + ")");
+            } else if (tempVal <= TEMP_LOW_C) {
+                reasons.add("temperatura_baixa(" + tempVal + ")");
             }
         }
 
         if (vitals.frequenciaCardiacaBpm() != null) {
-            int hr = vitals.frequenciaCardiacaBpm();
-            state.hr.addAndAvg(hr);
-            if (hr > HR_MAX_BPM) {
-                reasons.add("taquicardia(" + hr + ")");
-            } else if (hr < HR_MIN_BPM) {
-                reasons.add("bradicardia(" + hr + ")");
+            hrVal = vitals.frequenciaCardiacaBpm();
+            state.hr.addAndAvg(hrVal);
+            if (hrVal > HR_MAX_BPM) {
+                reasons.add("taquicardia(" + hrVal + ")");
+            } else if (hrVal < HR_MIN_BPM) {
+                reasons.add("bradicardia(" + hrVal + ")");
             }
         }
 
@@ -232,14 +245,21 @@ public final class SpeedWorker {
         }
 
         boolean isAnomaly = !reasons.isEmpty();
-        return new EvaluationResult(isAnomaly, primaryAvg != null ? primaryAvg : 0.0, reasons);
+        return new EvaluationResult(
+                isAnomaly,
+                primaryAvg != null ? primaryAvg : 0.0,
+                reasons,
+                spo2Val,
+                tempVal,
+                hrVal
+        );
     }
 
     private static String resolvePatientKey(TelemetryEvent event) {
         if (event.patientId() != null && !event.patientId().isBlank()) {
             return event.patientId();
         }
-        return event.deviceId() != null ? event.deviceId() : "unknown";
+        return event.deviceId() != null && !event.deviceId().isBlank() ? event.deviceId() : "unknown-patient";
     }
 
     private static Properties kafkaProps() {
@@ -264,20 +284,30 @@ public final class SpeedWorker {
             TelemetryEvent event,
             Instant processedTs,
             double rollingAvg,
-            boolean isAnomaly
+            EvaluationResult eval
     ) throws SQLException {
         Instant ingestTs = event.ingestTs() != null ? event.ingestTs() : processedTs;
         String location = event.executionLocation() != null ? event.executionLocation().name() : "LOCAL";
+        String patientId = resolvePatientKey(event);
+        String taskId = event.taskId() != null && !event.taskId().isBlank() ? event.taskId() : "unknown-task";
+        String alertReasons = eval.reasons().isEmpty() ? null : String.join(",", eval.reasons());
 
         ps.setString(1, event.eventId());
         ps.setString(2, event.deviceId());
-        ps.setString(3, event.taskId());
+        ps.setString(3, taskId);
         ps.setString(4, location);
         ps.setTimestamp(5, Timestamp.from(ingestTs));
         ps.setTimestamp(6, Timestamp.from(processedTs));
         ps.setInt(7, event.payloadBytes());
         ps.setDouble(8, rollingAvg);
-        ps.setBoolean(9, isAnomaly);
+        ps.setBoolean(9, eval.isAnomaly());
+        ps.setString(10, RUN_ID);
+        ps.setString(11, patientId);
+
+        if (eval.spo2Pct() != null) ps.setDouble(12, eval.spo2Pct()); else ps.setNull(12, Types.DOUBLE);
+        if (eval.tempC() != null) ps.setDouble(13, eval.tempC()); else ps.setNull(13, Types.DOUBLE);
+        if (eval.hrBpm() != null) ps.setInt(14, eval.hrBpm()); else ps.setNull(14, Types.INTEGER);
+        if (alertReasons != null) ps.setString(15, alertReasons); else ps.setNull(15, Types.VARCHAR);
     }
 
     private static String env(String key, String fallback) {
@@ -285,7 +315,14 @@ public final class SpeedWorker {
         return (val == null || val.isBlank()) ? fallback : val;
     }
 
-    private record EvaluationResult(boolean isAnomaly, double primaryRollingAvg, List<String> reasons) {}
+    private record EvaluationResult(
+            boolean isAnomaly,
+            double primaryRollingAvg,
+            List<String> reasons,
+            Double spo2Pct,
+            Double tempC,
+            Integer hrBpm
+    ) {}
 
     private static final class RollingWindow {
         private final int maxSize;
